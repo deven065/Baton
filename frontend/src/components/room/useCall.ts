@@ -57,7 +57,7 @@ interface JoinView {
   room: string;
   ringing: boolean;
 }
-type Peer = { pc: RTCPeerConnection; pending: RTCIceCandidateInit[]; initiator: boolean; restarts: number; queue: Promise<void> };
+type Peer = { pc: RTCPeerConnection; pending: RTCIceCandidateInit[]; initiator: boolean; restarts: number; queue: Promise<void>; makingOffer: boolean };
 type SendParams = RTCRtpSendParameters & { degradationPreference?: string };
 
 const room = (projectId: string) => `/api/projects/${projectId}/room`;
@@ -115,6 +115,9 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
   const qualityRef = useRef<QualityId>('720');
   const fpsRef = useRef<FpsId>(DEFAULT_FPS);
   const attempt = useRef(0);
+  /** False until the server has said which network servers to use; messages that arrive before that wait. */
+  const ready = useRef(false);
+  const early = useRef<SignalEvent[]>([]);
 
   const signal = useCallback((to: string, kind: 'offer' | 'answer' | 'ice', data: unknown) => {
     if (!projectId) return;
@@ -154,7 +157,7 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
     const existing = peers.current.get(userId);
     if (existing) return existing;
     const pc = new RTCPeerConnection({ iceServers: ice.current });
-    const peer: Peer = { pc, pending: [], initiator, restarts: 0, queue: Promise.resolve() };
+    const peer: Peer = { pc, pending: [], initiator, restarts: 0, queue: Promise.resolve(), makingOffer: false };
     peers.current.set(userId, peer);
     stream.current?.getTracks().forEach(t => pc.addTrack(t, stream.current!));
     preferHardwareCodecs(pc);
@@ -170,9 +173,10 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
       peer.restarts += 1;
       void (async () => {
         try {
+          peer.makingOffer = true;
           await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }));
           signal(userId, 'offer', pc.localDescription?.toJSON());
-        } catch { /* the peer is gone: the call-left event removes the tile */ }
+        } catch { /* the peer is gone: the call-left event removes the tile */ } finally { peer.makingOffer = false; }
       })();
     };
     pc.onconnectionstatechange = () => {
@@ -204,6 +208,8 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
 
   const cleanup = useCallback(() => {
     live.current = false;
+    ready.current = false;
+    early.current = [];
     peers.current.forEach(p => p.pc.close());
     peers.current.clear();
     stream.current?.getTracks().forEach(t => t.stop());
@@ -218,9 +224,13 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
   }, []);
 
   const callPeer = useCallback(async (p: Participant) => {
-    const { pc } = makePeer(p.userId, p.name, true);
-    await pc.setLocalDescription(await pc.createOffer());
-    signal(p.userId, 'offer', pc.localDescription?.toJSON());
+    const peer = makePeer(p.userId, p.name, true);
+    const { pc } = peer;
+    try {
+      peer.makingOffer = true;
+      await pc.setLocalDescription(await pc.createOffer());
+      signal(p.userId, 'offer', pc.localDescription?.toJSON());
+    } finally { peer.makingOffer = false; }
   }, [makePeer, signal]);
 
   const start = useCallback(async (withUser?: Participant) => {
@@ -276,7 +286,10 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
       ice.current = join.iceServers.map(i => ({ urls: i.urls, username: i.username ?? undefined, credential: i.credential ?? undefined }));
       setRelay(join.iceServers.some(i => i.urls.some(u => /^turns?:/i.test(u))));
       setStatus('live');
-      for (const p of join.others) await callPeer(p);
+      ready.current = true;
+      for (const e of early.current.splice(0)) onSignalRef.current(e);
+      // Call everyone already there, except anyone who has just called us.
+      for (const p of join.others) if (!peers.current.has(p.userId)) await callPeer(p);
       readSent();
     } catch (e) {
       cleanup();
@@ -296,6 +309,7 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
     cleanup();
   }, [projectId, cleanup]);
 
+  const onSignalRef = useRef<(s: SignalEvent) => void>(() => {});
   const peerRef = useRef<Participant | null>(null);
   peerRef.current = peer;
 
@@ -325,19 +339,28 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
 
   const onSignal = useCallback((s: SignalEvent) => {
     if (!live.current) return;
+    // Someone called before our own join finished: keep the message until we know the network servers, or the
+    // connection would be built without the relay and fail on strict networks.
+    if (!ready.current) { early.current.push(s); return; }
     const peer = makePeer(s.from, s.fromName);
     const { pc } = peer;
+    // "Perfect negotiation": when two people call each other at the same moment, the one with the smaller id
+    // gives way and answers; the other ignores the crossing offer. Without this both wait forever.
+    const polite = (selfId ?? '') < s.from;
     const handle = async () => {
       try {
         const payload = JSON.parse(s.data);
         if (s.kind === 'ice') {
-          if (pc.remoteDescription) await pc.addIceCandidate(payload); else peer.pending.push(payload);
+          if (pc.remoteDescription) await pc.addIceCandidate(payload).catch(() => { /* belongs to an offer we ignored */ });
+          else peer.pending.push(payload);
           return;
         }
-        // Two people joining at the same moment both call each other: the one with the larger id lets the other win.
-        if (s.kind === 'offer' && pc.signalingState !== 'stable' && (selfId ?? '') > s.from) return;
+        if (s.kind === 'answer' && pc.signalingState !== 'have-local-offer') return; // late or repeated
+        const collision = s.kind === 'offer' && (peer.makingOffer || pc.signalingState !== 'stable');
+        if (collision && !polite) return;
+        if (collision) await pc.setLocalDescription({ type: 'rollback' });
         await pc.setRemoteDescription(payload);
-        for (const c of peer.pending.splice(0)) await pc.addIceCandidate(c);
+        for (const c of peer.pending.splice(0)) await pc.addIceCandidate(c).catch(() => { /* stale */ });
         if (s.kind === 'offer') {
           await pc.setLocalDescription(await pc.createAnswer());
           signal(s.from, 'answer', pc.localDescription?.toJSON());
@@ -348,6 +371,8 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
     // applied while its network candidates arrive) are a classic cause of calls that connect only now and then.
     peer.queue = peer.queue.then(handle, handle);
   }, [makePeer, signal, selfId]);
+
+  onSignalRef.current = onSignal;
 
   /** After the live stream reconnects: if the server forgot us the call is over; otherwise drop anyone who left. */
   const onReconnect = useCallback((inCall: Participant[]) => {
