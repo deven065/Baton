@@ -6,7 +6,7 @@ import { useProject } from '@/data/live';
 import { useAuth } from '@/lib/auth';
 import { ApiError } from '@/lib/http';
 import { cn } from '@/lib/utils';
-import { FRAME_RATES, QUALITIES, SMOOTH_FPS, useCall, type FpsId, type QualityId, type Remote } from './useCall';
+import { FRAME_RATES, QUALITIES, useCall, type FpsId, type QualityId, type Remote } from './useCall';
 import { useRoom, type ChatMessage, type Participant } from './useRoom';
 
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -282,7 +282,7 @@ function CallView({ call, inCall, selfName, members, online }: { call: ReturnTyp
             <FpsPicker value={call.fps} onChange={call.setFps} />
           </label>
         </div>
-        <p className="text-caption text-ink-400">Your browser will ask to use your camera and microphone. Video goes straight between browsers. Smooth 60 fps is the default, as far as your camera can do it; the call lowers it by itself if your computer struggles. Testing with two devices in one room? Use headphones on both, or mute one, so the sound doesn’t echo.</p>
+        <p className="text-caption text-ink-400">Your browser will ask to use your camera and microphone. Video goes straight between browsers. Steady 30 fps in HD is the default, the same as Meet and Zoom; the call keeps the motion smooth and lowers sharpness by itself on a weak connection. Testing with two devices in one room? Use headphones on both, or mute one, so the sound doesn’t echo.</p>
       </div>
     );
   }
@@ -317,7 +317,7 @@ function CallView({ call, inCall, selfName, members, online }: { call: ReturnTyp
         <Button kind="danger" aria-label="Leave the call" onClick={call.leave}><PhoneOff className="size-4" aria-hidden />Leave</Button>
         <p className="basis-full text-center text-caption text-ink-300">
           {call.sent ? `Sending ${call.sent.width}×${call.sent.height}${call.sent.fps ? ` at ${call.sent.fps} fps` : ''}` : 'Sound only'}
-          {call.sent && call.sent.fps > 0 && call.sent.fps < SMOOTH_FPS ? ` · your camera tops out at ${call.sent.fps} fps; 60 to 90 needs a camera that supports it` : ''}
+          {call.sent && call.sent.fps > 0 && call.sent.fps < call.fps - 2 ? ` · your camera tops out at ${call.sent.fps} fps` : ''}
           {call.quality === '2160' && call.remotes.length > 1 ? ' · 4K to several people needs a very fast connection; the picture steps down by itself if it struggles' : ''}
         </p>
       </div>

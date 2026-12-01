@@ -8,10 +8,10 @@ import type { Participant, SignalEvent } from './useRoom';
  * and the call shows the real figure.
  */
 export const QUALITIES = [
-  { id: '720', label: 'HD · 720p', width: 1280, height: 720, kbps: 2500 },
-  { id: '1080', label: 'Full HD · 1080p', width: 1920, height: 1080, kbps: 5000 },
-  { id: '1440', label: '2K · 1440p', width: 2560, height: 1440, kbps: 9000 },
-  { id: '2160', label: '4K · 2160p', width: 3840, height: 2160, kbps: 18000 },
+  { id: '720', label: 'HD · 720p', width: 1280, height: 720, kbps: 1500 },
+  { id: '1080', label: 'Full HD · 1080p', width: 1920, height: 1080, kbps: 3000 },
+  { id: '1440', label: '2K · 1440p', width: 2560, height: 1440, kbps: 6000 },
+  { id: '2160', label: '4K · 2160p', width: 3840, height: 2160, kbps: 12000 },
 ] as const;
 export type QualityId = (typeof QUALITIES)[number]['id'];
 
@@ -26,10 +26,26 @@ export const FRAME_RATES = [
   { id: 90, label: 'Max · 90 fps' },
 ] as const;
 export type FpsId = (typeof FRAME_RATES)[number]['id'];
-export const SMOOTH_FPS = 60;
-const DEFAULT_FPS: FpsId = 60;
+// 30 fps is what Meet and Zoom send. Higher rates are offered, but as a default they make ordinary laptops and
+// home connections stutter, which looks far worse than 30 steady frames.
+const DEFAULT_FPS: FpsId = 30;
 /** Faster motion needs about this much more bandwidth per picture than 30 fps does. */
-const fpsBandwidth = (fps: number) => (fps > 30 ? 1.6 : 1);
+const fpsBandwidth = (fps: number) => (fps > 30 ? 1.5 : 1);
+
+/**
+ * Puts hardware-friendly codecs first: H.264 is encoded by the graphics chip on most laptops and phones, which
+ * leaves the processor free and keeps the picture smooth. Browsers without it keep their own order.
+ */
+function preferHardwareCodecs(pc: RTCPeerConnection) {
+  const caps = typeof RTCRtpSender !== 'undefined' ? RTCRtpSender.getCapabilities?.('video') : null;
+  if (!caps) return;
+  const rank = (mime: string) => (/h264/i.test(mime) ? 0 : /vp8/i.test(mime) ? 1 : 2);
+  const codecs = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+  for (const t of pc.getTransceivers()) {
+    if (t.sender.track?.kind !== 'video' || !('setCodecPreferences' in t)) continue;
+    try { t.setCodecPreferences(codecs); } catch { /* the browser keeps its own order */ }
+  }
+}
 
 export interface Remote { userId: string; name: string; stream: MediaStream | null; state: 'connecting' | 'connected' | 'failed' }
 export interface Sent { width: number; height: number; fps: number }
@@ -113,8 +129,8 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
 
   /**
    * Lets every outgoing picture use the bandwidth of the chosen quality. When the connection is strained the
-   * browser trades size and sharpness for smoothness ("balanced"), so the picture keeps moving instead of
-   * freezing; keeping full size at any cost is what makes a weak connection look like a slideshow.
+   * browser keeps the frame rate and gives up size and sharpness ("maintain-framerate"), so the picture keeps
+   * moving instead of freezing; keeping full size at any cost is what makes a weak connection look like a slideshow.
    * Everyone you send to gets a share of the budget, because every extra person is another upload on your
    * connection; without that, three people at once is what makes a home Wi-Fi stutter.
    */
@@ -128,7 +144,7 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
         if (!p.encodings?.length) p.encodings = [{}];
         p.encodings[0].maxBitrate = Math.round(budget);
         p.encodings[0].maxFramerate = fpsRef.current;
-        p.degradationPreference = 'balanced';
+        p.degradationPreference = 'maintain-framerate';
         try { await sender.setParameters(p); } catch { /* the browser keeps its own limit */ }
       }
     }
@@ -141,28 +157,37 @@ export function useCall(projectId: string | undefined, selfId: string | undefine
     const peer: Peer = { pc, pending: [], initiator, restarts: 0, queue: Promise.resolve() };
     peers.current.set(userId, peer);
     stream.current?.getTracks().forEach(t => pc.addTrack(t, stream.current!));
+    preferHardwareCodecs(pc);
+    let blip: number | undefined;
     pc.onicecandidate = e => { if (e.candidate) signal(userId, 'ice', e.candidate.toJSON()); };
     pc.ontrack = e => {
-      // A little buffering on the receiving side absorbs uneven network timing, which is what shows up as
-      // stutter and sound glitches on Wi-Fi. A fraction of a second is not noticeable in conversation.
-      (e.receiver as RTCRtpReceiver & { jitterBufferTarget?: number | null }).jitterBufferTarget = 150;
+      // The browser sizes its own receive buffer to the network; a fixed extra delay only made the call lag.
       setRemotes(r => ({
         ...r, [userId]: { ...(r[userId] ?? { userId, name, state: 'connecting' }), stream: e.streams[0] ?? new MediaStream([e.track]) },
       }));
     };
+    const restart = () => {
+      peer.restarts += 1;
+      void (async () => {
+        try {
+          await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }));
+          signal(userId, 'offer', pc.localDescription?.toJSON());
+        } catch { /* the peer is gone: the call-left event removes the tile */ }
+      })();
+    };
     pc.onconnectionstatechange = () => {
       const s = pc.connectionState;
-      // A path that dropped is tried again (the person who called does it, twice at most) before giving up.
-      const retry = s === 'failed' && peer.initiator && peer.restarts < 2;
-      if (retry) {
-        peer.restarts += 1;
-        void (async () => {
-          try {
-            await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }));
-            signal(userId, 'offer', pc.localDescription?.toJSON());
-          } catch { /* the peer is gone: the call-left event removes the tile */ }
-        })();
+      window.clearTimeout(blip);
+      // Bandwidth limits only stick once the connection is up.
+      if (s === 'connected') { peer.restarts = 0; void tune(qualityRef.current); }
+      // A Wi-Fi blip: if the path has not come back within a few seconds, find a new one instead of waiting for
+      // the browser to declare it failed (about half a minute). The person who called does it.
+      if (s === 'disconnected' && peer.initiator) {
+        blip = window.setTimeout(() => { if (pc.connectionState === 'disconnected' && peer.restarts < 3) restart(); }, 4000);
       }
+      // A path that dropped is tried again (three times at most) before giving up.
+      const retry = s === 'failed' && peer.initiator && peer.restarts < 3;
+      if (retry) restart();
       setRemotes(r => (r[userId] ? { ...r, [userId]: { ...r[userId], state: s === 'connected' ? 'connected' : s === 'failed' && !retry ? 'failed' : 'connecting' } } : r));
     };
     setRemotes(r => ({ ...r, [userId]: r[userId] ?? { userId, name, stream: null, state: 'connecting' } }));
